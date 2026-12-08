@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "./build",
+    "noEmit": false,
+    "sourceMap": false,
+    "declarationMap": false
+  },
+  "include": [
+    "index.ts",
+    "configure.ts",
+    "providers/**/*.ts",
+    "src/**/*.ts",
+    "stubs/**/*.ts"
+  ],
+  "exclude": ["node_modules", "build", "tests"]
+}

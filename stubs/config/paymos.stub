@@ -1,0 +1,24 @@
+{{{
+  exports({ to: app.configPath('paymos.ts') })
+}}}
+import env from '#start/env'
+import { defineConfig } from '@paymos/adonisjs'
+
+/**
+ * Configuration for the Paymos Merchant API client and webhook verifier.
+ *
+ * Paymos uses a single API origin (`https://api.paymos.io`) for both
+ * Sandbox (`pk_test_*` / `rk_test_*`) and Production (`pk_live_*` / `rk_live_*`).
+ */
+const paymosConfig = defineConfig({
+  apiKey: env.get('PAYMOS_API_KEY'),
+  apiSecret: env.get('PAYMOS_API_SECRET'),
+  payoutApiKey: env.get('PAYMOS_PAYOUT_API_KEY'),
+  payoutApiSecret: env.get('PAYMOS_PAYOUT_API_SECRET'),
+  webhookSecret: env.get('PAYMOS_WEBHOOK_SECRET'),
+  baseUrl: env.get('PAYMOS_BASE_URL', 'https://api.paymos.io'),
+  timeoutMs: 30_000,
+  webhookToleranceSeconds: 300,
+})
+
+export default paymosConfig

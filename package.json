@@ -1,0 +1,87 @@
+{
+  "name": "@paymos/adonisjs",
+  "version": "1.0.0",
+  "description": "Official AdonisJS v6 package for Paymos custodial crypto payment processing — HMAC-SHA256 API client, IoC service provider, Ace configure command, and fail-closed raw-body webhook middleware for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
+  "keywords": [
+    "adonisjs",
+    "adonis6",
+    "paymos",
+    "payments",
+    "crypto",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "webhooks"
+  ],
+  "homepage": "https://paymos.io/docs/server-sdks",
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/adonisjs-paymos/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Paymos-labs/adonisjs-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "type": "module",
+  "main": "./build/index.js",
+  "types": "./build/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./build/index.d.ts",
+      "import": "./build/index.js"
+    },
+    "./paymos_provider": {
+      "types": "./build/providers/paymos_provider.d.ts",
+      "import": "./build/providers/paymos_provider.js"
+    },
+    "./middleware": {
+      "types": "./build/src/middleware/paymos_webhook_middleware.d.ts",
+      "import": "./build/src/middleware/paymos_webhook_middleware.js"
+    },
+    "./webhooks": {
+      "types": "./build/src/webhooks.d.ts",
+      "import": "./build/src/webhooks.js"
+    },
+    "./configure": {
+      "types": "./build/configure.d.ts",
+      "import": "./build/configure.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "build",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('build', { recursive: true, force: true }))\"",
+    "copy:stubs": "node -e \"import('node:fs').then(fs => fs.cpSync('stubs', 'build/stubs', { recursive: true, filter: (s) => fs.statSync(s).isDirectory() || s.endsWith('.stub') }))\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json && npm run copy:stubs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "peerDependencies": {
+    "@adonisjs/core": "^6.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@adonisjs/core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@adonisjs/core": "^6.18.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
