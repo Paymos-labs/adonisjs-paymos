@@ -64,6 +64,8 @@ describe('Compiled build/ exports & packaged stubs verification', () => {
     expect(typeof rootMod.defineConfig).toBe('function')
     expect(typeof rootMod.PaymosClient).toBe('function')
     expect(typeof rootMod.configure).toBe('function')
+    expect(rootMod.PAYMOS_PROBLEM_CONTENT_TYPE).toBe('application/problem+json; charset=utf-8')
+    expect(rootMod.PAYMOS_PROBLEM_TYPE_BASE).toBe('https://paymos.io/docs/errors/codes')
     expect(typeof providerMod.default).toBe('function')
     expect(providerMod.default).toBe(providerMod.PaymosProvider)
     expect(typeof middlewareMod.default).toBe('function')

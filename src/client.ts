@@ -60,7 +60,7 @@ import {
   type VerifyWebhookOptions,
 } from './webhooks.js'
 
-export const PAYMOS_USER_AGENT = 'paymos-adonisjs/1.0.0'
+export const PAYMOS_USER_AGENT = 'paymos-adonisjs/1.0.1'
 const PAYMOS_MAX_RETRY_DELAY_MS = 30_000
 
 const ACCEPTED_ASSET_SET = new Set<string>(PAYMOS_ACCEPTED_ASSETS)

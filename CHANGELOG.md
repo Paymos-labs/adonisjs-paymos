@@ -5,6 +5,15 @@ All notable changes to `@paymos/adonisjs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-09
+
+### Security & Changed
+
+- **RFC 9457 Problem Details for `PaymosWebhookMiddleware`**: Converted all default HTTP error responses to canonical RFC 9457 `ProblemDetails` (`Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) with `{ type, title, status, detail, code }` linking to `https://paymos.io/docs/errors/codes#<code>` and removed the legacy `{ error: { code, message } }` response envelope.
+- **Zero exception-message or config-state leaks**: Replaced all dynamic error strings in default webhook HTTP responses with static allowlisted descriptions, masked internal configuration/verification failure codes (`missing_secret`, `invalid_options`, `invalid_body`, `signature_mismatch`) to generic `401 invalid_signature` (`"Webhook signature verification failed."`) in default HTTP responses while preserving accurate `PaymosWebhookMiddlewareErrorContext` codes for custom `onError` callbacks, and hardened unknown runtime error code handling.
+- Updated `README.md` controller error-handling example to log upstream `PaymosApiError` details server-side and return RFC 9457 `application/problem+json` with a static safe `detail`.
+- Updated `PAYMOS_USER_AGENT` to `paymos-adonisjs/1.0.1`.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

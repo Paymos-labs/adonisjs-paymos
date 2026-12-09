@@ -1,11 +1,15 @@
+import { HttpContextFactory } from '@adonisjs/core/factories/http'
 import type { HttpContext } from '@adonisjs/core/http'
 import { describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_WEBHOOK_MAX_BODY_BYTES,
+  PAYMOS_PROBLEM_CONTENT_TYPE,
+  PAYMOS_PROBLEM_TYPE_BASE,
   PaymosClient,
   PaymosConfigurationError,
   PaymosWebhookMiddleware,
   buildWebhookSignatureHeader,
+  type PaymosWebhookProblemDetails,
 } from '../index.js'
 
 const WEBHOOK_SECRET = 'whsec_adonis_middleware_test'
@@ -24,6 +28,8 @@ interface MockContextOptions {
   body?: unknown
   headers?: Record<string, string | string[] | undefined>
   containerPaymos?: PaymosClient | null
+  omitHeaderMethod?: boolean
+  omitJsonMethod?: boolean
 }
 
 function createMockHttpContext(opts: MockContextOptions = {}) {
@@ -34,20 +40,35 @@ function createMockHttpContext(opts: MockContextOptions = {}) {
 
   let statusCode = 200
   let sentBody: unknown = undefined
+  const responseHeaders: Record<string, string> = {}
 
-  const response = {
+  const response: Record<string, unknown> = {
     status(code: number) {
       statusCode = code
       return response
     },
-    json(payload: unknown) {
-      sentBody = payload
+    type(mimeType: string, charset?: string) {
+      responseHeaders['content-type'] = charset ? `${mimeType}; charset=${charset}` : mimeType
       return response
     },
     send(payload: unknown) {
       sentBody = payload
       return response
     },
+  }
+
+  if (!opts.omitHeaderMethod) {
+    response.header = (key: string, value: string) => {
+      responseHeaders[key.toLowerCase()] = value
+      return response
+    }
+  }
+
+  if (!opts.omitJsonMethod) {
+    response.json = (payload: unknown) => {
+      sentBody = payload
+      return response
+    }
   }
 
   const request: Record<string, unknown> = {
@@ -81,8 +102,36 @@ function createMockHttpContext(opts: MockContextOptions = {}) {
   return {
     ctx,
     getStatus: () => statusCode,
-    getBody: () => sentBody as { error?: { code: string; message: string } },
+    getHeaders: () => responseHeaders,
+    getBody: () => sentBody as Record<string, unknown>,
   }
+}
+
+function expectProblemResponse(
+  mock: ReturnType<typeof createMockHttpContext>,
+  expected: {
+    status: 400 | 401 | 413 | 500
+    title: string
+    code: PaymosWebhookProblemDetails['code']
+    detail: string
+  },
+  label?: string,
+) {
+  expect(mock.getStatus(), label).toBe(expected.status)
+  expect(mock.getHeaders()['content-type'], label).toBe(PAYMOS_PROBLEM_CONTENT_TYPE)
+  expect(mock.getHeaders()['x-content-type-options'], label).toBe('nosniff')
+  expect(mock.getHeaders()['cache-control'], label).toBe('no-store')
+
+  const body = mock.getBody()
+  expect(body, label).toBeDefined()
+  expect('error' in body, label).toBe(false)
+  expect(body, label).toEqual({
+    type: `${PAYMOS_PROBLEM_TYPE_BASE}#${expected.code}`,
+    title: expected.title,
+    status: expected.status,
+    detail: expected.detail,
+    code: expected.code,
+  })
 }
 
 describe('PaymosWebhookMiddleware', () => {
@@ -144,7 +193,7 @@ describe('PaymosWebhookMiddleware', () => {
     expect(next).toHaveBeenCalledTimes(1)
     expect(ctx.paymosWebhookEvent?.event_id).toBe('evt_adonis_1')
 
-    // Exceeding container tolerance (60s) fails closed with 401
+    // Exceeding container tolerance (60s) fails closed with 401 RFC 9457 ProblemDetails
     const staleHeader = buildWebhookSignatureHeader({
       secret: WEBHOOK_SECRET,
       timestamp: NOW - 61,
@@ -158,18 +207,22 @@ describe('PaymosWebhookMiddleware', () => {
     const staleNext = vi.fn()
     await middleware.handle(staleMock.ctx, staleNext, { nowSeconds: NOW })
     expect(staleNext).not.toHaveBeenCalled()
-    expect(staleMock.getStatus()).toBe(401)
-    expect(staleMock.getBody().error?.code).toBe('timestamp_out_of_range')
+    expectProblemResponse(staleMock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'timestamp_out_of_range',
+      detail: 'Webhook timestamp is outside the allowed replay window.',
+    })
   })
 
-  it('fails closed with 401 when webhookSecret is unset or explicitly empty', async () => {
+  it('fails closed with 401 and masks missing_secret / invalid_options to invalid_signature in default RFC 9457 HTTP responses', async () => {
     const header = buildWebhookSignatureHeader({
       secret: WEBHOOK_SECRET,
       timestamp: NOW,
       rawBody: SAMPLE_BODY,
     })
 
-    // Container client without webhookSecret
+    // Container client without webhookSecret -> masked in default ProblemDetails response
     const paymosNoWebhook = new PaymosClient({
       apiKey: 'pk_test_nosecret',
       apiSecret: 'sk_test_nosecret',
@@ -182,10 +235,15 @@ describe('PaymosWebhookMiddleware', () => {
     const next1 = vi.fn()
     await new PaymosWebhookMiddleware().handle(mock1.ctx, next1, { nowSeconds: NOW })
     expect(next1).not.toHaveBeenCalled()
-    expect(mock1.getStatus()).toBe(401)
-    expect(mock1.getBody().error?.code).toBe('missing_secret')
+    expectProblemResponse(mock1, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    })
+    expect(JSON.stringify(mock1.getBody())).not.toContain('missing_secret')
 
-    // Explicit empty route override must NOT fall back to container secret
+    // Explicit empty route override must NOT fall back to container secret and still masks default HTTP response
     const paymosWithSecret = new PaymosClient({
       apiKey: 'pk_test_withsecret',
       apiSecret: 'sk_test_withsecret',
@@ -202,11 +260,58 @@ describe('PaymosWebhookMiddleware', () => {
       nowSeconds: NOW,
     })
     expect(next2).not.toHaveBeenCalled()
-    expect(mock2.getStatus()).toBe(401)
-    expect(mock2.getBody().error?.code).toBe('missing_secret')
+    expectProblemResponse(mock2, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    })
+    expect(JSON.stringify(mock2.getBody())).not.toContain('missing_secret')
+    expect(JSON.stringify(mock2.getBody())).not.toContain(WEBHOOK_SECRET)
+
+    // Throwing nowSeconds callback -> invalid_options masked to invalid_signature with zero message leak
+    const clockCanary = 'SENSITIVE_CLOCK_INTERNAL_STACK_CANARY_999'
+    const mock3 = createMockHttpContext({
+      rawBody: SAMPLE_BODY,
+      headers: { 'x-webhook-signature': header },
+    })
+    const next3 = vi.fn()
+    await new PaymosWebhookMiddleware({
+      webhookSecret: WEBHOOK_SECRET,
+      nowSeconds: () => {
+        throw new Error(clockCanary)
+      },
+    }).handle(mock3.ctx, next3)
+    expect(next3).not.toHaveBeenCalled()
+    expectProblemResponse(mock3, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    })
+    expect(JSON.stringify(mock3.getBody())).not.toContain('invalid_options')
+    expect(JSON.stringify(mock3.getBody())).not.toContain(clockCanary)
+
+    // Out-of-range toleranceSeconds -> invalid_options masked to invalid_signature
+    const mock4 = createMockHttpContext({
+      rawBody: SAMPLE_BODY,
+      headers: { 'x-webhook-signature': header },
+    })
+    await new PaymosWebhookMiddleware({
+      webhookSecret: WEBHOOK_SECRET,
+      toleranceSeconds: -5,
+      nowSeconds: NOW,
+    }).handle(mock4.ctx, vi.fn())
+    expectProblemResponse(mock4, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    })
+    expect(JSON.stringify(mock4.getBody())).not.toContain('invalid_options')
   })
 
-  it('fails closed with 401 on missing, duplicate, malformed, expired, or tampered signatures without leaking secrets', async () => {
+  it('fails closed with 401 RFC 9457 ProblemDetails on missing, duplicate, malformed, expired, or tampered signatures without leaking secrets', async () => {
     const middleware = new PaymosWebhookMiddleware({
       webhookSecret: WEBHOOK_SECRET,
       toleranceSeconds: 300,
@@ -216,8 +321,12 @@ describe('PaymosWebhookMiddleware', () => {
     // Missing header
     const missingMock = createMockHttpContext({ rawBody: SAMPLE_BODY, headers: {} })
     await middleware.handle(missingMock.ctx, vi.fn())
-    expect(missingMock.getStatus()).toBe(401)
-    expect(missingMock.getBody().error?.code).toBe('missing_signature')
+    expectProblemResponse(missingMock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'missing_signature',
+      detail: 'Webhook signature header is missing.',
+    })
 
     // Duplicate headers (array)
     const validHeader = buildWebhookSignatureHeader({
@@ -230,8 +339,12 @@ describe('PaymosWebhookMiddleware', () => {
       headers: { 'x-webhook-signature': [validHeader, validHeader] },
     })
     await middleware.handle(dupMock.ctx, vi.fn())
-    expect(dupMock.getStatus()).toBe(401)
-    expect(dupMock.getBody().error?.code).toBe('invalid_header')
+    expectProblemResponse(dupMock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'Webhook signature header is missing or malformed.',
+    })
 
     // Duplicate t=
     const dupTsMock = createMockHttpContext({
@@ -239,8 +352,12 @@ describe('PaymosWebhookMiddleware', () => {
       headers: { 'x-webhook-signature': `t=${NOW},${validHeader}` },
     })
     await middleware.handle(dupTsMock.ctx, vi.fn())
-    expect(dupTsMock.getStatus()).toBe(401)
-    expect(dupTsMock.getBody().error?.code).toBe('invalid_header')
+    expectProblemResponse(dupTsMock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'Webhook signature header is missing or malformed.',
+    })
 
     // Tampered body (single extra space)
     const tamperedMock = createMockHttpContext({
@@ -250,12 +367,17 @@ describe('PaymosWebhookMiddleware', () => {
     const tamperedNext = vi.fn()
     await middleware.handle(tamperedMock.ctx, tamperedNext)
     expect(tamperedNext).not.toHaveBeenCalled()
-    expect(tamperedMock.getStatus()).toBe(401)
-    expect(tamperedMock.getBody().error?.code).toBe('signature_mismatch')
+    expectProblemResponse(tamperedMock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    })
     expect(JSON.stringify(tamperedMock.getBody())).not.toContain(WEBHOOK_SECRET)
+    expect(JSON.stringify(tamperedMock.getBody())).not.toContain('signature_mismatch')
   })
 
-  it('fails closed with 400 when raw body is missing or payload is invalid/non-object JSON', async () => {
+  it('fails closed with 400 RFC 9457 ProblemDetails when raw body is missing or payload is invalid/non-object JSON', async () => {
     const middleware = new PaymosWebhookMiddleware({
       webhookSecret: WEBHOOK_SECRET,
       nowSeconds: NOW,
@@ -275,8 +397,12 @@ describe('PaymosWebhookMiddleware', () => {
     const noRawNext = vi.fn()
     await middleware.handle(noRawMock.ctx, noRawNext)
     expect(noRawNext).not.toHaveBeenCalled()
-    expect(noRawMock.getStatus()).toBe(400)
-    expect(noRawMock.getBody().error?.code).toBe('missing_raw_body')
+    expectProblemResponse(noRawMock, {
+      status: 400,
+      title: 'Bad Request',
+      code: 'missing_raw_body',
+      detail: 'Raw webhook request body is required for signature verification.',
+    })
 
     // Validly signed non-object JSON payloads (arrays, null, primitives, invalid JSON)
     for (const badPayload of ['[1, 2, 3]', 'null', '"hello"', '42', 'true', '{broken-json']) {
@@ -292,12 +418,20 @@ describe('PaymosWebhookMiddleware', () => {
       const next = vi.fn()
       await middleware.handle(mock.ctx, next)
       expect(next).not.toHaveBeenCalled()
-      expect(mock.getStatus(), `Expected 400 for payload ${badPayload}`).toBe(400)
-      expect(mock.getBody().error?.code).toBe('invalid_payload')
+      expectProblemResponse(
+        mock,
+        {
+          status: 400,
+          title: 'Bad Request',
+          code: 'invalid_payload',
+          detail: 'Webhook payload must be a valid JSON object.',
+        },
+        `Expected 400 ProblemDetails for payload ${badPayload}`,
+      )
     }
   })
 
-  it('supports custom onError responder', async () => {
+  it('supports custom onError responder with accurate internal codes and static safe messages', async () => {
     const customResponder = vi.fn()
     const middleware = new PaymosWebhookMiddleware({
       webhookSecret: WEBHOOK_SECRET,
@@ -307,12 +441,71 @@ describe('PaymosWebhookMiddleware', () => {
 
     await middleware.handle(ctx, vi.fn())
     expect(customResponder).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 401, code: 'missing_signature' }),
+      {
+        status: 401,
+        code: 'missing_signature',
+        message: 'Webhook signature header is missing.',
+      },
       ctx,
     )
+
+    // Custom onError still receives internal missing_secret code (for server-side alerting)
+    const missingSecretResponder = vi.fn()
+    const missingSecretMock = createMockHttpContext({
+      rawBody: SAMPLE_BODY,
+      headers: {
+        'x-webhook-signature': buildWebhookSignatureHeader({
+          secret: WEBHOOK_SECRET,
+          timestamp: NOW,
+          rawBody: SAMPLE_BODY,
+        }),
+      },
+    })
+    await new PaymosWebhookMiddleware({
+      webhookSecret: '',
+      onError: missingSecretResponder,
+    }).handle(missingSecretMock.ctx, vi.fn())
+    expect(missingSecretResponder).toHaveBeenCalledWith(
+      {
+        status: 401,
+        code: 'missing_secret',
+        message: 'Webhook signing secret is not configured.',
+      },
+      missingSecretMock.ctx,
+    )
+
+    // Custom onError receives static safe invalid_options without leaking thrown clock error message
+    const invalidOptionsResponder = vi.fn()
+    const canary = 'INTERNAL_CLOCK_SECRET_CANARY_XYZ'
+    const invalidOptMock = createMockHttpContext({
+      rawBody: SAMPLE_BODY,
+      headers: {
+        'x-webhook-signature': buildWebhookSignatureHeader({
+          secret: WEBHOOK_SECRET,
+          timestamp: NOW,
+          rawBody: SAMPLE_BODY,
+        }),
+      },
+    })
+    await new PaymosWebhookMiddleware({
+      webhookSecret: WEBHOOK_SECRET,
+      nowSeconds: () => {
+        throw new Error(canary)
+      },
+      onError: invalidOptionsResponder,
+    }).handle(invalidOptMock.ctx, vi.fn())
+    expect(invalidOptionsResponder).toHaveBeenCalledWith(
+      {
+        status: 401,
+        code: 'invalid_options',
+        message: 'Webhook verification configuration is invalid.',
+      },
+      invalidOptMock.ctx,
+    )
+    expect(JSON.stringify(invalidOptionsResponder.mock.calls[0]?.[0])).not.toContain(canary)
   })
 
-  it('enforces maxBodyBytes (default 1 MiB) and rejects oversized bodies with 413 before HMAC and JSON parsing', async () => {
+  it('enforces maxBodyBytes (default 1 MiB) and rejects oversized bodies with 413 RFC 9457 ProblemDetails before HMAC and JSON parsing', async () => {
     expect(DEFAULT_WEBHOOK_MAX_BODY_BYTES).toBe(1_048_576)
     expect(PaymosWebhookMiddleware.prototype.handle.length).toBe(2)
 
@@ -355,8 +548,12 @@ describe('PaymosWebhookMiddleware', () => {
       nowSeconds: NOW,
     }).handle(oversizedMock.ctx, next1)
     expect(next1).not.toHaveBeenCalled()
-    expect(oversizedMock.getStatus()).toBe(413)
-    expect(oversizedMock.getBody().error?.code).toBe('payload_too_large')
+    expectProblemResponse(oversizedMock, {
+      status: 413,
+      title: 'Payload Too Large',
+      code: 'payload_too_large',
+      detail: 'Webhook request body exceeds the maximum allowed size.',
+    })
 
     // Multi-byte UTF-8 string whose char length < 256 but byteLength > 256 is rejected with 413
     const multibyteOversized = '€'.repeat(100) // 100 chars, 300 UTF-8 bytes
@@ -369,11 +566,15 @@ describe('PaymosWebhookMiddleware', () => {
       maxBodyBytes: 256,
       nowSeconds: NOW,
     }).handle(multibyteMock.ctx, vi.fn())
-    expect(multibyteMock.getStatus()).toBe(413)
-    expect(multibyteMock.getBody().error?.code).toBe('payload_too_large')
+    expectProblemResponse(multibyteMock, {
+      status: 413,
+      title: 'Payload Too Large',
+      code: 'payload_too_large',
+      detail: 'Webhook request body exceeds the maximum allowed size.',
+    })
   })
 
-  it('rejects validly signed invalid UTF-8 Buffer payloads with 400 invalid_payload', async () => {
+  it('rejects validly signed invalid UTF-8 Buffer payloads with 400 invalid_payload ProblemDetails', async () => {
     const invalidUtf8 = Buffer.from([0xff, 0xfe, 0xfd, 0x80])
     const validHeader = buildWebhookSignatureHeader({
       secret: WEBHOOK_SECRET,
@@ -390,7 +591,67 @@ describe('PaymosWebhookMiddleware', () => {
       nowSeconds: NOW,
     }).handle(mock.ctx, next)
     expect(next).not.toHaveBeenCalled()
-    expect(mock.getStatus()).toBe(400)
-    expect(mock.getBody().error?.code).toBe('invalid_payload')
+    expectProblemResponse(mock, {
+      status: 400,
+      title: 'Bad Request',
+      code: 'invalid_payload',
+      detail: 'Webhook payload must be a valid JSON object.',
+    })
+  })
+
+  it('falls back cleanly to response.type() and response.send() on minimal response adapters', async () => {
+    const mock = createMockHttpContext({
+      rawBody: SAMPLE_BODY,
+      headers: {},
+      omitHeaderMethod: true,
+      omitJsonMethod: true,
+    })
+    await new PaymosWebhookMiddleware({
+      webhookSecret: WEBHOOK_SECRET,
+      nowSeconds: NOW,
+    }).handle(mock.ctx, vi.fn())
+
+    expect(mock.getStatus()).toBe(401)
+    expect(mock.getHeaders()['content-type']).toBe(PAYMOS_PROBLEM_CONTENT_TYPE)
+    expect(mock.getBody()).toEqual({
+      type: `${PAYMOS_PROBLEM_TYPE_BASE}#missing_signature`,
+      title: 'Unauthorized',
+      status: 401,
+      detail: 'Webhook signature header is missing.',
+      code: 'missing_signature',
+    })
+  })
+
+  it('preserves application/problem+json and security headers on real @adonisjs/core HttpContext & Response', async () => {
+    const ctx = new HttpContextFactory().create()
+    const writeHeadSpy = vi.spyOn(ctx.response.response, 'writeHead')
+    const middleware = new PaymosWebhookMiddleware({
+      webhookSecret: WEBHOOK_SECRET,
+      nowSeconds: NOW,
+    })
+
+    await middleware.handle(ctx, vi.fn())
+    ctx.response.finish()
+
+    expect(ctx.response.getStatus()).toBe(401)
+    expect(ctx.response.getHeader('content-type')).toBe(PAYMOS_PROBLEM_CONTENT_TYPE)
+    expect(ctx.response.getHeader('x-content-type-options')).toBe('nosniff')
+    expect(ctx.response.getHeader('cache-control')).toBe('no-store')
+    expect(writeHeadSpy).toHaveBeenCalledWith(
+      401,
+      expect.objectContaining({
+        'content-type': PAYMOS_PROBLEM_CONTENT_TYPE,
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store',
+      }),
+    )
+    expect(ctx.response.getBody()).toEqual({
+      type: `${PAYMOS_PROBLEM_TYPE_BASE}#missing_signature`,
+      title: 'Unauthorized',
+      status: 401,
+      detail: 'Webhook signature header is missing.',
+      code: 'missing_signature',
+    })
+    expect('error' in (ctx.response.getBody() as Record<string, unknown>)).toBe(false)
   })
 })

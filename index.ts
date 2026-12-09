@@ -59,10 +59,14 @@ export {
   DEFAULT_WEBHOOK_MAX_BODY_BYTES,
   MAX_WEBHOOK_MAX_BODY_BYTES,
   MIN_WEBHOOK_MAX_BODY_BYTES,
+  PAYMOS_PROBLEM_CONTENT_TYPE,
+  PAYMOS_PROBLEM_TYPE_BASE,
   PaymosWebhookMiddleware,
   type PaymosWebhookMiddlewareErrorCode,
   type PaymosWebhookMiddlewareErrorContext,
   type PaymosWebhookMiddlewareOptions,
+  type PaymosWebhookProblemDetails,
+  type PaymosWebhookPublicErrorCode,
 } from './src/middleware/paymos_webhook_middleware.js'
 export {
   DEFAULT_WEBHOOK_TOLERANCE_SECONDS,

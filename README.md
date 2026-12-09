@@ -80,7 +80,7 @@ import app from '@adonisjs/core/services/app'
 import { PaymosApiError } from '@paymos/adonisjs'
 
 export default class CheckoutController {
-  async store({ request, response }: HttpContext) {
+  async store({ request, response, logger }: HttpContext) {
     const paymos = await app.container.make('paymos')
     const { orderId, amount, currency } = request.only(['orderId', 'amount', 'currency'])
 
@@ -109,11 +109,26 @@ export default class CheckoutController {
       })
     } catch (error) {
       if (error instanceof PaymosApiError) {
-        return response.status(error.status).json({
-          code: error.code,
-          detail: error.detail,
-          errors: error.errors,
-        })
+        logger.error(
+          { status: error.status, code: error.code, traceId: error.traceId },
+          'Paymos invoice creation failed',
+        )
+        const isClientError = error.status >= 400 && error.status < 500
+        const status = isClientError ? 400 : 502
+        const code = isClientError ? 'invalid_request' : 'upstream_error'
+        const title = isClientError ? 'Bad Request' : 'Bad Gateway'
+        return response
+          .status(status)
+          .header('content-type', 'application/problem+json; charset=utf-8')
+          .header('x-content-type-options', 'nosniff')
+          .header('cache-control', 'no-store')
+          .json({
+            type: `https://paymos.io/docs/errors/codes#${code}`,
+            title,
+            status,
+            detail: 'Unable to create Paymos invoice.',
+            code,
+          })
       }
       throw error
     }
@@ -190,7 +205,7 @@ export default class PaymosWebhooksController {
 - Returns **`413 Payload Too Large`** if the raw body exceeds `maxBodyBytes` (default `1_048_576` bytes / 1 MiB, bounded `256..10_485_760`), checked before HMAC computation and JSON parsing.
 - Returns **`401 Unauthorized`** if `webhookSecret` is unset/empty, `X-Webhook-Signature` is missing/duplicated/malformed, the timestamp exceeds `toleranceSeconds`, or no `v1=` signature matches the raw bytes.
 - Returns **`400 Bad Request`** if `ctx.request.raw()` is missing/empty, invalid UTF-8, invalid JSON, or a non-object JSON value (`null`, arrays, or primitives).
-- Error responses never leak secrets, expected digests, or internal stack traces.
+- Default error responses use RFC 9457 `application/problem+json; charset=utf-8` (`{ type, title, status, detail, code }`) with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, masking internal configuration errors (`missing_secret`, `invalid_options`) as `invalid_signature` and never leaking secrets, expected digests, raw exception messages, or internal stack traces.
 
 ### 3. Payment Channels, Refunds, Balances & Withdrawals
 

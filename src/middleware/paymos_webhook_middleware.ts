@@ -3,7 +3,6 @@ import type { NextFn } from '@adonisjs/core/types/http'
 import type { PaymosClient } from '../client.js'
 import {
   PaymosConfigurationError,
-  PaymosWebhookPayloadError,
   PaymosWebhookSignatureError,
   type PaymosWebhookErrorCode,
 } from '../errors.js'
@@ -20,6 +19,9 @@ export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 1_048_576 // 1 MiB
 export const MIN_WEBHOOK_MAX_BODY_BYTES = 256
 export const MAX_WEBHOOK_MAX_BODY_BYTES = 10_485_760 // 10 MiB
 
+export const PAYMOS_PROBLEM_CONTENT_TYPE = 'application/problem+json; charset=utf-8'
+export const PAYMOS_PROBLEM_TYPE_BASE = 'https://paymos.io/docs/errors/codes'
+
 export type PaymosWebhookMiddlewareErrorCode =
   | PaymosWebhookErrorCode
   | 'missing_signature'
@@ -27,10 +29,28 @@ export type PaymosWebhookMiddlewareErrorCode =
   | 'payload_too_large'
   | 'invalid_payload'
 
+export type PaymosWebhookPublicErrorCode =
+  | 'invalid_signature'
+  | 'missing_signature'
+  | 'invalid_header'
+  | 'timestamp_out_of_range'
+  | 'missing_raw_body'
+  | 'payload_too_large'
+  | 'invalid_payload'
+  | 'internal_error'
+
 export interface PaymosWebhookMiddlewareErrorContext {
   readonly status: 400 | 401 | 413
   readonly code: PaymosWebhookMiddlewareErrorCode
   readonly message: string
+}
+
+export interface PaymosWebhookProblemDetails {
+  readonly type: string
+  readonly title: string
+  readonly status: 400 | 401 | 413 | 500
+  readonly detail: string
+  readonly code: PaymosWebhookPublicErrorCode
 }
 
 export interface PaymosWebhookMiddlewareOptions {
@@ -52,7 +72,10 @@ export interface PaymosWebhookMiddlewareOptions {
   signatureHeader?: string
   /** Optional clock (or Unix timestamp in seconds) for deterministic verification. */
   nowSeconds?: number | ((ctx: HttpContext) => number)
-  /** Optional custom error responder. Defaults to JSON `{ error: { code, message } }`. */
+  /**
+   * Optional custom error responder. Defaults to an RFC 9457 `application/problem+json`
+   * Problem Details response (`{ type, title, status, detail, code }`).
+   */
   onError?: (
     error: PaymosWebhookMiddlewareErrorContext,
     ctx: HttpContext,
@@ -71,6 +94,23 @@ declare module '@adonisjs/core/http' {
   }
 }
 
+const HTTP_TITLES: Record<400 | 401 | 413 | 500, string> = {
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  413: 'Payload Too Large',
+  500: 'Internal Server Error',
+}
+
+interface PublicWebhookProblem {
+  readonly code: PaymosWebhookPublicErrorCode
+  readonly detail: string
+}
+
+const DEFAULT_SIGNATURE_PROBLEM: PublicWebhookProblem = {
+  code: 'invalid_signature',
+  detail: 'Webhook signature verification failed.',
+}
+
 const PUBLIC_SIGNATURE_ERROR_MESSAGES: Record<PaymosWebhookErrorCode, string> = {
   missing_secret: 'Webhook signing secret is not configured.',
   invalid_options: 'Webhook verification configuration is invalid.',
@@ -78,6 +118,53 @@ const PUBLIC_SIGNATURE_ERROR_MESSAGES: Record<PaymosWebhookErrorCode, string> = 
   invalid_header: 'Webhook signature header is missing or malformed.',
   timestamp_out_of_range: 'Webhook timestamp is outside the allowed replay window.',
   signature_mismatch: 'Webhook signature verification failed.',
+}
+
+function mapErrorToPublicProblem(
+  error: PaymosWebhookMiddlewareErrorContext,
+): PublicWebhookProblem {
+  switch (error.code) {
+    case 'missing_signature':
+      return {
+        code: 'missing_signature',
+        detail: 'Webhook signature header is missing.',
+      }
+    case 'invalid_header':
+      return {
+        code: 'invalid_header',
+        detail: 'Webhook signature header is missing or malformed.',
+      }
+    case 'timestamp_out_of_range':
+      return {
+        code: 'timestamp_out_of_range',
+        detail: 'Webhook timestamp is outside the allowed replay window.',
+      }
+    case 'missing_raw_body':
+      return {
+        code: 'missing_raw_body',
+        detail: 'Raw webhook request body is required for signature verification.',
+      }
+    case 'payload_too_large':
+      return {
+        code: 'payload_too_large',
+        detail: 'Webhook request body exceeds the maximum allowed size.',
+      }
+    case 'invalid_payload':
+      return {
+        code: 'invalid_payload',
+        detail: 'Webhook payload must be a valid JSON object.',
+      }
+    case 'missing_secret':
+    case 'invalid_options':
+    case 'invalid_body':
+    case 'signature_mismatch':
+      return DEFAULT_SIGNATURE_PROBLEM
+    default: {
+      const _exhaustive: never = error.code
+      void _exhaustive
+      return DEFAULT_SIGNATURE_PROBLEM
+    }
+  }
 }
 
 function validateMaxBodyBytes(value: unknown): number {
@@ -103,14 +190,33 @@ function sendErrorResponse(
     return onError(error, ctx)
   }
 
-  const payload = {
-    error: {
-      code: error.code,
-      message: error.message,
-    },
+  const { code: publicCode, detail: publicDetail } = mapErrorToPublicProblem(error)
+  const payload: PaymosWebhookProblemDetails = {
+    type: `${PAYMOS_PROBLEM_TYPE_BASE}#${publicCode}`,
+    title: HTTP_TITLES[error.status],
+    status: error.status,
+    detail: publicDetail,
+    code: publicCode,
   }
 
   const response = ctx.response.status(error.status)
+  const headerTarget =
+    typeof response.header === 'function'
+      ? response
+      : typeof ctx.response.header === 'function'
+        ? ctx.response
+        : null
+
+  if (headerTarget) {
+    headerTarget.header('content-type', PAYMOS_PROBLEM_CONTENT_TYPE)
+    headerTarget.header('x-content-type-options', 'nosniff')
+    headerTarget.header('cache-control', 'no-store')
+  } else if (typeof response.type === 'function') {
+    response.type('application/problem+json', 'utf-8')
+  } else if (typeof ctx.response.type === 'function') {
+    ctx.response.type('application/problem+json', 'utf-8')
+  }
+
   if (typeof response.json === 'function') {
     return response.json(payload)
   }
@@ -238,7 +344,7 @@ export class PaymosWebhookMiddleware {
         {
           status: 401,
           code: 'missing_signature',
-          message: `Missing ${headerName} header.`,
+          message: 'Webhook signature header is missing.',
         },
         onError,
       )
@@ -326,7 +432,10 @@ export class PaymosWebhookMiddleware {
       }
     } catch (error) {
       const code: PaymosWebhookErrorCode =
-        error instanceof PaymosWebhookSignatureError ? error.code : 'signature_mismatch'
+        error instanceof PaymosWebhookSignatureError &&
+        Object.hasOwn(PUBLIC_SIGNATURE_ERROR_MESSAGES, error.code)
+          ? error.code
+          : 'signature_mismatch'
       return sendErrorResponse(
         ctx,
         {
@@ -341,17 +450,13 @@ export class PaymosWebhookMiddleware {
     let event: PaymosWebhookEvent
     try {
       event = parseWebhookPayload(rawBody)
-    } catch (error) {
-      const message =
-        error instanceof PaymosWebhookPayloadError
-          ? 'Webhook payload must be a valid JSON object.'
-          : 'Webhook payload could not be parsed.'
+    } catch {
       return sendErrorResponse(
         ctx,
         {
           status: 400,
           code: 'invalid_payload',
-          message,
+          message: 'Webhook payload must be a valid JSON object.',
         },
         onError,
       )
