@@ -1,6 +1,7 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import type { NextFn } from '@adonisjs/core/types/http'
 import type { PaymosClient } from '../client.js'
+import { detectCredentialEnvironment } from '../define_config.js'
 import {
   PaymosConfigurationError,
   PaymosWebhookSignatureError,
@@ -28,6 +29,7 @@ export type PaymosWebhookMiddlewareErrorCode =
   | 'missing_raw_body'
   | 'payload_too_large'
   | 'invalid_payload'
+  | 'environment_mismatch'
 
 export type PaymosWebhookPublicErrorCode =
   | 'invalid_signature'
@@ -37,10 +39,11 @@ export type PaymosWebhookPublicErrorCode =
   | 'missing_raw_body'
   | 'payload_too_large'
   | 'invalid_payload'
+  | 'environment_mismatch'
   | 'internal_error'
 
 export interface PaymosWebhookMiddlewareErrorContext {
-  readonly status: 400 | 401 | 413
+  readonly status: 400 | 401 | 403 | 413
   readonly code: PaymosWebhookMiddlewareErrorCode
   readonly message: string
 }
@@ -48,7 +51,7 @@ export interface PaymosWebhookMiddlewareErrorContext {
 export interface PaymosWebhookProblemDetails {
   readonly type: string
   readonly title: string
-  readonly status: 400 | 401 | 413 | 500
+  readonly status: 400 | 401 | 403 | 413 | 500
   readonly detail: string
   readonly code: PaymosWebhookPublicErrorCode
 }
@@ -60,6 +63,10 @@ export interface PaymosWebhookMiddlewareOptions {
    * If explicitly set to `""` or `undefined`, fails closed with HTTP `401`.
    */
   webhookSecret?: string
+  /** Optional Paymos API key (`pk_live_*`/`pk_test_*`/`rk_live_*`/`rk_test_*`) for environment parity checks. */
+  apiKey?: string
+  /** Optional explicit Paymos environment (`'production'`/`'live'` or `'sandbox'`/`'test'`). */
+  environment?: string
   /** Replay-window tolerance in seconds (`0..86400`). Defaults to config value or `300`. */
   toleranceSeconds?: number
   /**
@@ -94,11 +101,83 @@ declare module '@adonisjs/core/http' {
   }
 }
 
-const HTTP_TITLES: Record<400 | 401 | 413 | 500, string> = {
+const HTTP_TITLES: Record<400 | 401 | 403 | 413 | 500, string> = {
   400: 'Bad Request',
   401: 'Unauthorized',
+  403: 'Forbidden',
   413: 'Payload Too Large',
   500: 'Internal Server Error',
+}
+
+type PaymosEnvironment = 'live' | 'test'
+
+function parseExplicitEnvironment(
+  rawValue: unknown,
+): { present: boolean; value: PaymosEnvironment | null } {
+  if (rawValue === undefined || rawValue === null) {
+    return { present: false, value: null }
+  }
+  if (typeof rawValue !== 'string') {
+    return { present: true, value: null }
+  }
+  const normalized = rawValue.trim().toLowerCase()
+  if (normalized === '') {
+    return { present: false, value: null }
+  }
+  if (normalized === 'live' || normalized === 'production' || normalized === 'prod') {
+    return { present: true, value: 'live' }
+  }
+  if (normalized === 'test' || normalized === 'sandbox') {
+    return { present: true, value: 'test' }
+  }
+  return { present: true, value: null }
+}
+
+function resolveWebhookEnvironment(sources: {
+  environment?: unknown
+  apiKey?: unknown
+  clientEnvironment?: PaymosEnvironment | null
+  webhookSecret?: unknown
+}): { ok: true; expectedEnvironment: PaymosEnvironment | null } | { ok: false; message: string } {
+  const parsedEnv = parseExplicitEnvironment(sources.environment)
+  if (parsedEnv.present && parsedEnv.value === null) {
+    return {
+      ok: false,
+      message: 'Configured Paymos environment must be "production"/"live" or "sandbox"/"test".',
+    }
+  }
+
+  const detected = new Set<PaymosEnvironment>()
+  if (parsedEnv.value !== null) {
+    detected.add(parsedEnv.value)
+  }
+  const apiKeyEnv =
+    typeof sources.apiKey === 'string' ? detectCredentialEnvironment(sources.apiKey.trim()) : null
+  if (apiKeyEnv !== null) {
+    detected.add(apiKeyEnv)
+  }
+  if (sources.clientEnvironment === 'live' || sources.clientEnvironment === 'test') {
+    detected.add(sources.clientEnvironment)
+  }
+  const secretEnv =
+    typeof sources.webhookSecret === 'string'
+      ? detectCredentialEnvironment(sources.webhookSecret.trim())
+      : null
+  if (secretEnv !== null) {
+    detected.add(secretEnv)
+  }
+
+  if (detected.has('live') && detected.has('test')) {
+    return {
+      ok: false,
+      message:
+        'Webhook secret prefix conflicts with the configured Paymos API key or environment.',
+    }
+  }
+
+  const expectedEnvironment =
+    parsedEnv.value ?? apiKeyEnv ?? sources.clientEnvironment ?? secretEnv ?? null
+  return { ok: true, expectedEnvironment }
 }
 
 interface PublicWebhookProblem {
@@ -153,6 +232,12 @@ function mapErrorToPublicProblem(
       return {
         code: 'invalid_payload',
         detail: 'Webhook payload must be a valid JSON object.',
+      }
+    case 'environment_mismatch':
+      return {
+        code: 'environment_mismatch',
+        detail:
+          'Webhook secret or event environment does not match the configured Paymos environment.',
       }
     case 'missing_secret':
     case 'invalid_options':
@@ -278,6 +363,14 @@ export class PaymosWebhookMiddleware {
   constructor(options: PaymosWebhookMiddlewareOptions = {}) {
     if (options.maxBodyBytes !== undefined) {
       validateMaxBodyBytes(options.maxBodyBytes)
+    }
+    const envCheck = resolveWebhookEnvironment({
+      environment: options.environment,
+      apiKey: options.apiKey,
+      webhookSecret: options.webhookSecret,
+    })
+    if (!envCheck.ok) {
+      throw new PaymosConfigurationError(envCheck.message)
     }
     this.#defaultOptions = options
   }
@@ -460,6 +553,54 @@ export class PaymosWebhookMiddleware {
         },
         onError,
       )
+    }
+
+    if (containerClient === null) {
+      containerClient = await resolveContainerClient(ctx)
+    }
+
+    const envResolution = resolveWebhookEnvironment({
+      environment: routeOptions?.environment ?? this.#defaultOptions.environment,
+      apiKey: routeOptions?.apiKey ?? this.#defaultOptions.apiKey,
+      clientEnvironment: containerClient?.environment ?? null,
+      webhookSecret: explicitRouteSecret || explicitDefaultSecret ? explicitSecret : undefined,
+    })
+    if (!envResolution.ok) {
+      return sendErrorResponse(
+        ctx,
+        {
+          status: 403,
+          code: 'environment_mismatch',
+          message:
+            'Webhook secret or event environment does not match the configured Paymos environment.',
+        },
+        onError,
+      )
+    }
+
+    if (envResolution.expectedEnvironment !== null) {
+      const eventData =
+        event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data)
+          ? (event.data as Record<string, unknown>)
+          : null
+      const expectedIsTest = envResolution.expectedEnvironment === 'test'
+      if (
+        !eventData ||
+        !Object.prototype.hasOwnProperty.call(eventData, 'is_test') ||
+        typeof eventData.is_test !== 'boolean' ||
+        eventData.is_test !== expectedIsTest
+      ) {
+        return sendErrorResponse(
+          ctx,
+          {
+            status: 403,
+            code: 'environment_mismatch',
+            message:
+              'Webhook secret or event environment does not match the configured Paymos environment.',
+          },
+          onError,
+        )
+      }
     }
 
     const rawBodyString =

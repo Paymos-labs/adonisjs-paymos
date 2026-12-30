@@ -471,10 +471,10 @@ export function isPayoutKey(apiKey: string): boolean {
 }
 
 export function detectCredentialEnvironment(value: string): 'live' | 'test' | null {
-  if (/^(?:pk|rk|sk)_live_/i.test(value)) {
+  if (/^(?:pk|rk|sk|whsec)_live_/i.test(value)) {
     return 'live'
   }
-  if (/^(?:pk|rk|sk)_test_/i.test(value)) {
+  if (/^(?:pk|rk|sk|whsec)_test_/i.test(value)) {
     return 'test'
   }
   return null
@@ -491,7 +491,7 @@ function assertConsistentCredentialEnvironments(values: readonly (string | undef
   }
   if (environments.has('live') && environments.has('test')) {
     throw new PaymosConfigurationError(
-      'All configured Paymos credentials (apiKey, apiSecret, payoutApiKey, payoutApiSecret) must belong to the same environment (all Sandbox *_test_* or all Production *_live_*).',
+      'All configured Paymos credentials (apiKey, apiSecret, payoutApiKey, payoutApiSecret, webhookSecret) must belong to the same environment (all Sandbox *_test_* or all Production *_live_*).',
     )
   }
 }
@@ -552,12 +552,18 @@ export function defineConfig(config: PaymosConfig | ResolvedPaymosConfig): Resol
     }
   }
 
-  assertConsistentCredentialEnvironments([apiKey, apiSecret, payoutApiKey, payoutApiSecret])
-
   let webhookSecret: string | undefined
   if (config.webhookSecret !== undefined && config.webhookSecret !== '') {
     webhookSecret = validateSecret(config.webhookSecret, 'webhookSecret')
   }
+
+  assertConsistentCredentialEnvironments([
+    apiKey,
+    apiSecret,
+    payoutApiKey,
+    payoutApiSecret,
+    webhookSecret,
+  ])
 
   if (config.allowInsecureHttp !== undefined && typeof config.allowInsecureHttp !== 'boolean') {
     throw new PaymosConfigurationError('allowInsecureHttp must be a boolean.')

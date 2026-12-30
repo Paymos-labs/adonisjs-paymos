@@ -193,6 +193,39 @@ describe('defineConfig & anti-SSRF validation', () => {
         payoutApiSecret: 'SK_TEST_2',
       }),
     ).not.toThrow()
+
+    // R10-A5-02: webhookSecret prefix parity against apiKey/apiSecret/payoutApiKey
+    expect(() =>
+      defineConfig({
+        apiKey: 'pk_live_1',
+        apiSecret: 'sk_live_1',
+        webhookSecret: 'whsec_test_wrong',
+      }),
+    ).toThrow(PaymosConfigurationError)
+
+    expect(() =>
+      defineConfig({
+        apiKey: 'pk_test_1',
+        apiSecret: 'sk_test_1',
+        webhookSecret: 'whsec_live_wrong',
+      }),
+    ).toThrow(PaymosConfigurationError)
+
+    expect(() =>
+      defineConfig({
+        apiKey: 'pk_live_1',
+        apiSecret: 'sk_live_1',
+        webhookSecret: 'whsec_live_ok',
+      }),
+    ).not.toThrow()
+
+    expect(() =>
+      defineConfig({
+        apiKey: 'pk_live_1',
+        apiSecret: 'sk_live_1',
+        webhookSecret: 'whsec_generic_unprefixed',
+      }),
+    ).not.toThrow()
   })
 
   it('enforces strict HTTPS anti-SSRF baseUrl validation by default', () => {

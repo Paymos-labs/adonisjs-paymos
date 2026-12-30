@@ -110,7 +110,7 @@ function createMockHttpContext(opts: MockContextOptions = {}) {
 function expectProblemResponse(
   mock: ReturnType<typeof createMockHttpContext>,
   expected: {
-    status: 400 | 401 | 413 | 500
+    status: 400 | 401 | 403 | 413 | 500
     title: string
     code: PaymosWebhookProblemDetails['code']
     detail: string
@@ -174,13 +174,20 @@ describe('PaymosWebhookMiddleware', () => {
       webhookSecret: WEBHOOK_SECRET,
       webhookToleranceSeconds: 60,
     })
+    const containerBody = JSON.stringify({
+      event_id: 'evt_adonis_1',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: NOW,
+      data: { invoice_id: 'inv_1', status: 'paid', is_test: true },
+    })
     const header = buildWebhookSignatureHeader({
       secret: WEBHOOK_SECRET,
       timestamp: NOW - 45,
-      rawBody: SAMPLE_BODY,
+      rawBody: containerBody,
     })
     const { ctx } = createMockHttpContext({
-      rawBody: SAMPLE_BODY,
+      rawBody: containerBody,
       headers: { 'x-webhook-signature': header },
       containerPaymos: paymos,
     })
@@ -197,10 +204,10 @@ describe('PaymosWebhookMiddleware', () => {
     const staleHeader = buildWebhookSignatureHeader({
       secret: WEBHOOK_SECRET,
       timestamp: NOW - 61,
-      rawBody: SAMPLE_BODY,
+      rawBody: containerBody,
     })
     const staleMock = createMockHttpContext({
-      rawBody: SAMPLE_BODY,
+      rawBody: containerBody,
       headers: { 'x-webhook-signature': staleHeader },
       containerPaymos: paymos,
     })
@@ -653,5 +660,150 @@ describe('PaymosWebhookMiddleware', () => {
       code: 'missing_signature',
     })
     expect('error' in (ctx.response.getBody() as Record<string, unknown>)).toBe(false)
+  })
+
+  it('enforces whsec_live_/whsec_test_ parity and strict boolean data.is_test before attaching event or calling next() (R10-A5-02)', async () => {
+    // PaymosClient safe environment getter
+    const liveClient = new PaymosClient({
+      apiKey: 'pk_live_adonis_1',
+      apiSecret: 'sk_live_adonis_1',
+      webhookSecret: 'whsec_live_adonis_1',
+    })
+    const testClient = new PaymosClient({
+      apiKey: 'pk_test_adonis_1',
+      apiSecret: 'sk_test_adonis_1',
+      webhookSecret: 'whsec_generic_adonis_1',
+    })
+    expect(liveClient.environment).toBe('live')
+    expect(testClient.environment).toBe('test')
+
+    // Constructor rejects static secret-vs-apiKey/environment mismatch
+    expect(
+      () =>
+        new PaymosWebhookMiddleware({
+          webhookSecret: 'whsec_test_1',
+          apiKey: 'pk_live_1',
+        }),
+    ).toThrow(PaymosConfigurationError)
+    expect(
+      () =>
+        new PaymosWebhookMiddleware({
+          webhookSecret: 'whsec_live_1',
+          environment: 'sandbox',
+        }),
+    ).toThrow(PaymosConfigurationError)
+
+    // Route override whsec_test_* conflicts with container pk_live_* client -> HTTP 403 environment_mismatch before next()
+    const validLiveBody = JSON.stringify({
+      event_id: 'evt_adonis_live_1',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: NOW,
+      data: { invoice_id: 'inv_1', is_test: false },
+    })
+    const routeMismatchMock = createMockHttpContext({
+      rawBody: validLiveBody,
+      headers: {
+        'x-webhook-signature': buildWebhookSignatureHeader({
+          secret: 'whsec_test_override',
+          timestamp: NOW,
+          rawBody: validLiveBody,
+        }),
+      },
+      containerPaymos: liveClient,
+    })
+    const routeMismatchNext = vi.fn()
+    await new PaymosWebhookMiddleware().handle(routeMismatchMock.ctx, routeMismatchNext, {
+      webhookSecret: 'whsec_test_override',
+      nowSeconds: NOW,
+    })
+    expect(routeMismatchNext).not.toHaveBeenCalled()
+    expect(routeMismatchMock.ctx.paymosWebhookEvent).toBeUndefined()
+    expectProblemResponse(routeMismatchMock, {
+      status: 403,
+      title: 'Forbidden',
+      code: 'environment_mismatch',
+      detail:
+        'Webhook secret or event environment does not match the configured Paymos environment.',
+    })
+
+    // Live client rejects sandbox is_test: true, missing is_test, and non-boolean is_test -> HTTP 403
+    for (const badData of [
+      { invoice_id: 'inv_1', is_test: true },
+      { invoice_id: 'inv_1' },
+      { invoice_id: 'inv_1', is_test: 'false' },
+      { invoice_id: 'inv_1', is_test: 0 },
+      { invoice_id: 'inv_1', is_test: null },
+    ]) {
+      const badBody = JSON.stringify({
+        event_id: 'evt_adonis_bad',
+        event_type: 'invoice.paid',
+        version: 1,
+        occurred_at: NOW,
+        data: badData,
+      })
+      const badMock = createMockHttpContext({
+        rawBody: badBody,
+        headers: {
+          'x-webhook-signature': buildWebhookSignatureHeader({
+            secret: 'whsec_live_adonis_1',
+            timestamp: NOW,
+            rawBody: badBody,
+          }),
+        },
+        containerPaymos: liveClient,
+      })
+      const next = vi.fn()
+      await new PaymosWebhookMiddleware().handle(badMock.ctx, next, { nowSeconds: NOW })
+      expect(next).not.toHaveBeenCalled()
+      expect(badMock.ctx.paymosWebhookEvent).toBeUndefined()
+      expectProblemResponse(badMock, {
+        status: 403,
+        title: 'Forbidden',
+        code: 'environment_mismatch',
+        detail:
+          'Webhook secret or event environment does not match the configured Paymos environment.',
+      })
+    }
+
+    // Valid live event passes with liveClient; valid sandbox event passes with unprefixed secret + testClient
+    const okLiveMock = createMockHttpContext({
+      rawBody: validLiveBody,
+      headers: {
+        'x-webhook-signature': buildWebhookSignatureHeader({
+          secret: 'whsec_live_adonis_1',
+          timestamp: NOW,
+          rawBody: validLiveBody,
+        }),
+      },
+      containerPaymos: liveClient,
+    })
+    const okLiveNext = vi.fn().mockResolvedValue(undefined)
+    await new PaymosWebhookMiddleware().handle(okLiveMock.ctx, okLiveNext, { nowSeconds: NOW })
+    expect(okLiveNext).toHaveBeenCalledTimes(1)
+    expect(okLiveMock.ctx.paymosWebhookEvent?.event_id).toBe('evt_adonis_live_1')
+
+    const validSandboxBody = JSON.stringify({
+      event_id: 'evt_adonis_sandbox_1',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: NOW,
+      data: { invoice_id: 'inv_2', is_test: true },
+    })
+    const okSandboxMock = createMockHttpContext({
+      rawBody: validSandboxBody,
+      headers: {
+        'x-webhook-signature': buildWebhookSignatureHeader({
+          secret: 'whsec_generic_adonis_1',
+          timestamp: NOW,
+          rawBody: validSandboxBody,
+        }),
+      },
+      containerPaymos: testClient,
+    })
+    const okSandboxNext = vi.fn().mockResolvedValue(undefined)
+    await new PaymosWebhookMiddleware().handle(okSandboxMock.ctx, okSandboxNext, { nowSeconds: NOW })
+    expect(okSandboxNext).toHaveBeenCalledTimes(1)
+    expect(okSandboxMock.ctx.paymosWebhookEvent?.event_id).toBe('evt_adonis_sandbox_1')
   })
 })

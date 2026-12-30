@@ -8,6 +8,7 @@ import {
 } from './crypto.js'
 import {
   defineConfig,
+  detectCredentialEnvironment,
   isPayoutKey,
   PAYMOS_MAX_RETRIES_LIMIT,
   type PaymosConfig,
@@ -332,6 +333,18 @@ export class PaymosClient {
 
   get hasWebhookSecret(): boolean {
     return this.#webhookSecret !== undefined
+  }
+
+  /**
+   * Safe environment indicator inferred from configured Paymos credentials
+   * (`'live'` for `*_live_*`, `'test'` for `*_test_*`, or `null` when unprefixed).
+   */
+  get environment(): 'live' | 'test' | null {
+    return (
+      detectCredentialEnvironment(this.#apiKey) ??
+      (this.#payoutApiKey ? detectCredentialEnvironment(this.#payoutApiKey) : null) ??
+      (this.#webhookSecret ? detectCredentialEnvironment(this.#webhookSecret) : null)
+    )
   }
 
   #resolveCredentials(scope: PaymosCredentialScope): { apiKey: string; apiSecret: string } {

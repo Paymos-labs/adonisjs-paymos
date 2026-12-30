@@ -1,6 +1,6 @@
 {
   "name": "@paymos/adonisjs",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Official AdonisJS v6 package for Paymos custodial crypto payment processing — HMAC-SHA256 API client, IoC service provider, Ace configure command, and fail-closed raw-body webhook middleware for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
   "keywords": [
     "adonisjs",

@@ -62,7 +62,7 @@ describe('PaymosProvider IoC container integration', () => {
       event_type: 'invoice.paid',
       version: 1,
       occurred_at: now,
-      data: { invoice_id: 'inv_provider_1' },
+      data: { invoice_id: 'inv_provider_1', is_test: true },
     })
     const header = buildWebhookSignatureHeader({
       secret: webhookSecret,
@@ -112,7 +112,7 @@ describe('PaymosProvider IoC container integration', () => {
       event_type: 'invoice.paid',
       version: 1,
       occurred_at: now,
-      data: { invoice_id: 'inv_resolver_1' },
+      data: { invoice_id: 'inv_resolver_1', is_test: true },
     })
     const header = buildWebhookSignatureHeader({
       secret: webhookSecret,
