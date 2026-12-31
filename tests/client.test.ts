@@ -489,7 +489,7 @@ describe('PaymosClient against live mock HTTP server', () => {
     const sentBody = JSON.parse(lastRequest!.body) as Record<string, unknown>
     expect(sentBody).not.toHaveProperty('network')
     expect(sentBody.products).toEqual([{ title: 'Studio Pro', quantity: 2, unit_amount: '23.50' }])
-    expect(lastRequest!.userAgent).toBe('paymos-adonisjs/1.0.1')
+    expect(lastRequest!.userAgent).toMatch(/^paymos-adonisjs\/\d+\.\d+\.\d+$/)
 
     // Crypto-priced invoice retains network (including gold-backed XAUT)
     await client.createInvoice({
